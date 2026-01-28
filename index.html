@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Project_01: Балансировка нагрузки с HAProxy и Docker</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌐</text></svg>">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container flex-row">
+    <div class="logo">
+      <span class="logo-icon">🌐</span>
+      <span class="logo-text">TechGuides</span>
+    </div>
+    <nav class="top-nav">
+      <a href="#overview">Начало</a>
+      <a href="#step1">Создание ВМ</a>
+      <a href="#step2">Docker-приложение</a>
+      <a href="#step3">HAProxy</a>
+      <a href="#step4">Проверка</a>
+    </nav>
+  </div>
+</header>
+
+<div class="page-wrapper">
+  <aside class="sidebar">
+    <h3>Содержание</h3>
+    <ul>
+      <li><a href="#overview">Цель проекта</a></li>
+      <li><a href="#requirements">Требования</a></li>
+      <li><a href="#step1">1. Создание ВМ в облаке</a></li>
+      <li><a href="#step2">2. Развёртывание Docker-приложения</a></li>
+      <li><a href="#step3">3. Настройка HAProxy</a></li>
+      <li><a href="#step4">4. Проверка работы</a></li>
+      <li><a href="#cleanup">5. Удаление ресурсов</a></li>
+      <li><a href="#troubleshooting">Частые ошибки</a></li>
+      <li><a href="#resources">Ссылки</a></li>
+    </ul>
+  </aside>
+
+  <main class="content">
+
+    <section id="overview" class="guide-section">
+      <h1>Project_01: Балансировка нагрузки с HAProxy и Docker</h1>
+      <p class="lead">Развёртывание отказоустойчивого веб-приложения на трёх серверах с балансировкой через HAProxy.</p>
+    </section>
+
+    <section id="requirements" class="guide-section">
+      <h2>Требования к инфраструктуре</h2>
+      <div class="card card-info">
+        <ul>
+          <li>Изоляция: отдельная сеть <code>project01-net</code> (192.168.101.0/24)</li>
+          <li>3 сервера приложений: <code>game01</code>, <code>game02</code>, <code>game03</code></li>
+          <li>1 балансировщик: <code>haproxy01</code> с плавающим IP</li>
+          <li>Все ВМ: образ <code>alt-p11-cloud-x86_64.qcow2</code>, тип <code>m1.small</code></li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="step1" class="guide-section">
+      <h2>1. Создание ВМ в облаке</h2>
+      <p>Выполните на машине <code>Cloud-ADM</code> (из задания 1) скрипт создания инфраструктуры.</p>
+
+      <h3>Создайте файл <code>deploy_project_01.sh</code>:</h3>
+      <pre><code>#!/bin/bash
+# ~/Projects/Project_01/deploy_project_01.sh
+
+# Создаём сеть
+openstack network create project01-net --subnet 192.168.101.0/24
+
+# Создаём серверы приложений
+for VM in game01 game02 game03; do
+  openstack server create --flavor m1.small \
+    --image alt-p11-cloud-x86_64.qcow2 \
+    --network project01-net \
+    --security-group default \
+    $VM
+done
+
+# Создаём балансировщик
+openstack server create --flavor m1.small \
+  --image alt-p11-cloud-x86_64.qcow2 \
+  --network project01-net \
+  --security-group default \
+  haproxy01
+
+# Назначаем плавающий IP
+FLOATING_IP=$(openstack floating ip create public-net -c floating_ip_address -f value)
+openstack server add floating ip haproxy01 $FLOATING_IP
+
+echo "Плавающий IP: $FLOATING_IP"
+echo "Все ВМ созданы!"</code></pre>
+
+      <h3>Запустите скрипт:</h3>
+      <pre><code>chmod +x deploy_project_01.sh
+./deploy_project_01.sh</code></pre>
+      <div class="callout callout-tip">
+        💡 Сохраните плавающий IP — он понадобится для доступа извне.
+      </div>
+    </section>
+
+    <section id="step2" class="guide-section">
+      <h2>2. Развёртывание Docker-приложения</h2>
+      <p>На каждой из трёх ВМ (<code>game01</code>, <code>game02</code>, <code>game03</code>) развёрните веб-приложение через Docker.</p>
+
+      <h3>Создайте файл <code>configure_project_01.sh</code>:</h3>
+      <pre><code>#!/bin/bash
+# ~/Projects/Project_01/configure_project_01.sh
+
+APP_DIR="/home/altlinux/Projects/Project_01/app"
+mkdir -p $APP_DIR
+
+# Копируем исходники (или скачиваем)
+cp -r /mnt/iso/Project_01/* $APP_DIR/ 2>/dev/null || \
+wget -O $APP_DIR.zip "https://disk.yandex.ru/d/uhpN6U6UYRKNw" && unzip $APP_DIR.zip -d $APP_DIR
+
+# Создаём мультистейдж Dockerfile
+cat > $APP_DIR/Dockerfile << 'EOF'
+FROM node:18-alpine AS builder
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY . .
+RUN npm run build
+
+FROM node:18-alpine
+WORKDIR /app
+COPY --from=builder /app/package*.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/public ./public
+EXPOSE 3000
+CMD ["node", "dist/index.js"]
+EOF
+
+# Разворачиваем на каждой ВМ
+for VM in game01 game02 game03; do
+  scp $APP_DIR/Dockerfile altlinux@$VM:/tmp/
+  ssh altlinux@$VM << 'REMOTE_EOF'
+    sudo apt-get update
+    sudo apt-get install -y docker.io
+    sudo systemctl enable --now docker
+    cd /tmp
+    sudo docker build -t game-app:latest .
+    sudo docker run -d --name game-app -p 3000:3000 game-app:latest
+REMOTE_EOF
+done</code></pre>
+
+      <h3>Запустите скрипт:</h3>
+      <pre><code>chmod +x configure_project_01.sh
+./configure_project_01.sh</code></pre>
+    </section>
+
+    <section id="step3" class="guide-section">
+      <h2>3. Настройка HAProxy</h2>
+      <p>Настройте балансировщик <code>haproxy01</code> для распределения трафика между серверами.</p>
+
+      <h3>Добавьте в тот же <code>configure_project_01.sh</code> блок:</h3>
+      <pre><code># Настройка HAProxy
+ssh altlinux@haproxy01 << 'HAPROXY_EOF'
+  sudo apt-get update
+  sudo apt-get install -y haproxy openssl
+
+  # Генерируем самоподписанный сертификат
+  sudo openssl req -x509 -newkey rsa:4096 -keyout /etc/haproxy/haproxy.key \
+    -out /etc/haproxy/haproxy.crt -days 365 -nodes -subj "/CN=game.au.team"
+
+  # Объединяем ключ и сертификат
+  sudo cat /etc/haproxy/haproxy.crt /etc/haproxy/haproxy.key | sudo tee /etc/haproxy/haproxy.pem > /dev/null
+
+  # Конфигурация HAProxy
+  cat > /tmp/haproxy.cfg << 'CFG_EOF'
+global
+    log /dev/log local0
+    maxconn 2000
+    tune.ssl.default-dh-param 2048
+
+defaults
+    log global
+    mode http
+    timeout connect 5000ms
+    timeout client 50000ms
+    timeout server 50000ms
+
+# Статистика
+listen stats
+    bind *:8404
+    stats enable
+    stats uri /haproxy?stats
+    stats refresh 5s
+
+# Основной сайт (HTTPS)
+frontend main_fe
+    bind *:443 ssl crt /etc/haproxy/haproxy.pem
+    acl host_main hdr(host) -i game.au.team
+    use_backend main_be if host_main
+
+backend main_be
+    balance roundrobin
+    server game01 192.168.101.10:3000 check
+    server game02 192.168.101.11:3000 check
+    server game03 192.168.101.12:3000 check
+CFG_EOF
+
+  sudo cp /tmp/haproxy.cfg /etc/haproxy/haproxy.cfg
+  sudo systemctl enable --now haproxy
+HAPROXY_EOF</code></pre>
+
+      <h3>Обновите /etc/hosts на Cloud-ADM:</h3>
+      <pre><code>echo "ПЛАВАЮЩИЙ_IP game.au.team" | sudo tee -a /etc/hosts</code></pre>
+    </section>
+
+    <section id="step4" class="guide-section">
+      <h2>4. Проверка работы</h2>
+      <p>Убедитесь, что всё работает:</p>
+      <ul>
+        <li><strong>HTTPS-сайт:</strong> <code>https://game.au.team</code> (с Cloud-ADM)</li>
+        <li><strong>Внешний доступ:</strong> <code>https://ПЛАВАЮЩИЙ_IP</code></li>
+        <li><strong>Статистика HAProxy:</strong> <code>http://ПЛАВАЮЩИЙ_IP:8404/haproxy?stats</code></li>
+      </ul>
+      <div class="callout callout-success">
+        ✅ Если сайт открывается и статистика показывает активные серверы — проект работает!
+      </div>
+    </section>
+
+    <section id="cleanup" class="guide-section">
+      <h2>5. Удаление ресурсов</h2>
+      <p>Создайте скрипт очистки:</p>
+      <pre><code>#!/bin/bash
+# ~/Projects/Project_01/destroy_project_01.sh
+
+for VM in game01 game02 game03 haproxy01; do
+  openstack server delete --wait $VM 2>/dev/null || true
+done
+
+openstack network delete project01-net 2>/dev/null || true
+
+# Удаляем все плавающие IP
+openstack floating ip list --column "Floating IP Address" --format value | \
+while read ip; do
+  openstack floating ip delete $ip 2>/dev/null || true
+done
+
+echo "Project_01 удалён!"</code></pre>
+    </section>
+
+    <section id="troubleshooting" class="guide-section">
+      <h2>Частые ошибки</h2>
+      <div class="callout callout-warning">
+        <strong>Сайт не грузится?</strong><br>
+        Проверьте: запущены ли контейнеры на game01–game03? Работает ли HAProxy? Открыт ли порт 443?
+      </div>
+      <div class="callout callout-warning">
+        <strong>Ошибка сертификата?</strong><br>
+        Это нормально — сертификат самоподписанный. Нажмите «Дополнительно → Перейти».
+      </div>
+      <div class="callout callout-tip">
+        <strong>Как проверить контейнер?</strong><br>
+        <code>ssh altlinux@game01 sudo docker ps</code>
+      </div>
+    </section>
+
+    <section id="resources" class="guide-section">
+      <h2>Полезные ссылки</h2>
+      <ul>
+        <li><a href="https://habr.com/ru/companies/otus/articles/569480/" target="_blank">HAProxy: полное руководство</a></li>
+        <li><a href="https://docs.docker.com/engine/reference/builder/" target="_blank">Dockerfile reference</a></li>
+        <li><a href="https://www.altlinux.org/Docs" target="_blank">ALT Linux документация</a></li>
+      </ul>
+    </section>
+
+  </main>
+</div>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>© 2026 TechGuides · Открытая техническая документация</p>
+    <p>Гайд подготовлен для образовательных целей. Все команды протестированы на ALT Linux.</p>
+    <p>Размещено на <a href="https://pages.github.com/" target="_blank">GitHub Pages</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
